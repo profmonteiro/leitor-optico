@@ -130,16 +130,17 @@ const GEO = {
 const QUESTOES = GEO.linhas.map(l => l.q);
 
 const CFG = {
-  larguraAnalise: 1280,  // px máx. do lado maior do quadro de análise
-  fatorTinta: 0.55,      // limiar = tinta + fator * (papel - tinta)
-  preenchMin: 0.45,      // fração mínima do anel escuro para considerar marcada
-  estaveis: 3            // quadros idênticos seguidos para confirmar
+  larguraAnalise: 640,   // px máx. do lado maior do quadro de análise (menor latência)
+  fatorTinta: 0.50,      // limiar = tinta + fator * (papel - tinta)
+  preenchMin: 0.60,      // fração escura mínima do miolo da bolha (absoluta)
+  contrasteMin: 0.30,    // excesso mínimo sobre a bolha "vazia típica" (mediana das 35 bolhas)
+  estaveis: 3,           // votos iguais para confirmar
+  janela: 6              // nº de quadros recentes na votação (tolera oscilação pontual)
 };
 
-// Anel de amostragem da bolha (evita a letra central e o contorno): 3 raios × 16 ângulos
-const ANEL = [];
-[0.50, 0.62, 0.74].forEach((rf, ri) => {
-  const n = 16;
+// Amostragem do miolo da bolha: centro + 3 anéis (até 0.70 R, longe do contorno impresso)
+const ANEL = [[0, 0]];
+[[0.25, 6], [0.5, 12], [0.7, 16]].forEach(([rf, n], ri) => {
   for (let k = 0; k < n; k++) {
     const a = ((k + (ri % 2) * 0.5) / n) * Math.PI * 2;
     ANEL.push([Math.cos(a) * rf, Math.sin(a) * rf]);
@@ -162,7 +163,7 @@ let travado = false, agendado = false;
 
 function zerarEstado(manterQR) {
   if (!manterQR) { E.info = null; E.gab = null; E.falhasQR = 0; E.msgQR = null; }
-  E.chave = null; E.estavel = 0; E.t0 = 0;
+  E.chave = null; E.estavel = 0; E.t0 = 0; E.hist = [];
 }
 zerarEstado(false);
 
@@ -419,6 +420,29 @@ function escolherQuatro(cands) {
   return melhor;
 }
 
+// Refina o centro de cada âncora com centroide ponderado pela escuridão (meio-contraste).
+function refinarAncoras(quad) {
+  const w = B.aw, h = B.ah, g = B.gray;
+  return quad.map(p => {
+    const lado = Math.sqrt(p.n), r = Math.max(6, Math.round(lado * 0.6));
+    const x0 = Math.max(0, Math.round(p.x) - r), x1 = Math.min(w - 1, Math.round(p.x) + r);
+    const y0 = Math.max(0, Math.round(p.y) - r), y1 = Math.min(h - 1, Math.round(p.y) + r);
+    const vals = [];
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) vals.push(g[y * w + x]);
+    vals.sort((a, b) => a - b);
+    const ink = vals[Math.floor(vals.length * 0.05)], bg = vals[Math.floor(vals.length * 0.9)];
+    if (bg - ink < 30) return p;
+    let sw = 0, sx = 0, sy = 0;
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const t = (bg - g[y * w + x]) / (bg - ink) - 0.5;
+      if (t > 0) { sw += t; sx += t * (x + 0.5); sy += t * (y + 0.5); }
+    }
+    if (sw <= 0) return p;
+    const nx = sx / sw, ny = sy / sw;
+    return Math.hypot(nx - p.x, ny - p.y) > lado * 0.5 ? p : { ...p, x: nx, y: ny };
+  });
+}
+
 // ---------- Homografia ----------
 function resolverLinear(A, b) {
   const n = b.length;
@@ -539,7 +563,7 @@ function aceitarQR(texto) {
 
 function definirProva(info, g) {
   E.info = info; E.gab = g; E.msgQR = null;
-  E.chave = null; E.estavel = 0;
+  E.chave = null; E.estavel = 0; E.hist = [];
   tituloEl.textContent = 'Leitor Óptico — ' + (info.id || 'prova');
   atualizarBtnSemQR();
 }
@@ -579,16 +603,20 @@ function preenchimento(H, cx, cy, thr) {
 }
 
 function lerRespostas(H, thr) {
-  return GEO.linhas.map(linha => {
-    const marks = GEO.colunas.map((cx, j) => {
+  const linhas = GEO.linhas.map(linha => ({
+    q: linha.q,
+    marks: GEO.colunas.map((cx, j) => {
       const f = preenchimento(H, cx, linha.y, thr);
       const c = aplicarH(H, cx, linha.y), b = aplicarH(H, cx + GEO.R, linha.y);
       return { letra: GEO.letras[j], f, x: c.x, y: c.y, r: Math.hypot(b.x - c.x, b.y - c.y) };
-    });
-    // Várias alternativas podem ser marcadas na mesma questão
-    const marcadas = marks.filter(m => m.f >= CFG.preenchMin).map(m => m.letra);
-    marks.forEach(m => { m.cheia = marcadas.includes(m.letra); });
-    return { q: linha.q, marcadas, marks };
+    })
+  }));
+  // Linha de base: mediana de todas as bolhas (a maioria está vazia → inclui só a letra impressa)
+  const todas = linhas.flatMap(l => l.marks.map(m => m.f)).sort((a, b) => a - b);
+  const base = todas[Math.floor(todas.length / 2)];
+  return linhas.map(l => {
+    l.marks.forEach(m => { m.cheia = m.f >= CFG.preenchMin && (m.f - base) >= CFG.contrasteMin; });
+    return { q: l.q, marcadas: l.marks.filter(m => m.cheia).map(m => m.letra), marks: l.marks };
   });
 }
 
@@ -598,11 +626,12 @@ function analisar(rgba) {
   gerarCinza(rgba);
   binarizar();
   const cands = acharAncoras();
-  const quad = escolherQuatro(cands);
+  let quad = escolherQuatro(cands);
+  if (quad) quad = refinarAncoras(quad);
   octx.clearRect(0, 0, B.aw, B.ah);
 
   if (!quad) {
-    E.estavel = 0; E.chave = null; E.t0 = 0;
+    E.estavel = 0; E.chave = null; E.t0 = 0; E.hist = [];
     setStatus(`Procurando o cartão... (âncoras: ${Math.min(cands.length, 4)}/4)`);
     return;
   }
@@ -630,8 +659,11 @@ function analisar(rgba) {
   desenharDeteccao(hip.c, respostas);
 
   const chave = (E.info.id || '') + '|' + respostas.map(r => r.q + ':' + r.marcadas.join('')).join(',');
-  if (chave === E.chave) E.estavel++; else { E.chave = chave; E.estavel = 1; }
-  setStatus(`Lendo... (${E.estavel}/${CFG.estaveis})`);
+  E.hist = E.hist || [];
+  E.hist.push(chave);
+  if (E.hist.length > CFG.janela) E.hist.shift();
+  E.estavel = E.hist.filter(k => k === chave).length;
+  setStatus(`Lendo... (${Math.min(E.estavel, CFG.estaveis)}/${CFG.estaveis})`);
 
   if (E.estavel >= CFG.estaveis) exibirResultado(respostas, Math.round(performance.now() - E.t0));
 }
